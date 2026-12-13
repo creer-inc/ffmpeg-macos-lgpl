@@ -1,0 +1,175 @@
+# SPDX-License-Identifier: LGPL-2.1-or-later
+#
+# Builds the LGPL ffmpeg and ffprobe for macOS arm64 from source, checks them, and (when
+# `publish` is true, from main only) attaches them, the corresponding sources and the build
+# scripts to a new release. A release is never overwritten: rebuilding means a new tag
+# (-r<N+1>).
+name: Build macOS arm64
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag, e.g. ffmpeg-9.1-macos-arm64-r1 (must match macos/sources.sh)"
+        required: true
+        type: string
+      publish:
+        description: "Create and publish the release after the checks pass (main only)"
+        required: false
+        default: false
+        type: boolean
+
+permissions: {}
+
+concurrency:
+  group: build-macos-arm64
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  build:
+    # Third-party sources are built here, so this job gets read access only.
+    runs-on: macos-26
+    permissions:
+      contents: read
+    timeout-minutes: 90
+    env:
+      TAG: ${{ inputs.tag }}
+      PUBLISH: ${{ inputs.publish }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check the inputs
+        run: |
+          # shellcheck source=/dev/null
+          . macos/sources.sh
+          expected="ffmpeg-${FFMPEG_VERSION}-macos-arm64-${RELEASE_NUMBER}"
+          if [ "$TAG" != "$expected" ]; then
+            echo "::error::tag '$TAG' does not match macos/sources.sh ('$expected')"
+            exit 1
+          fi
+          if [ "$PUBLISH" = true ] && [ "$GITHUB_REF" != refs/heads/main ]; then
+            echo "::error::publishing is allowed from main only (this run is on $GITHUB_REF)"
+            exit 1
+          fi
+
+      - name: Refuse an existing tag or release
+        if: inputs.publish
+        # The token stays in this step: the build steps run third-party configure scripts.
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash ci/release.sh absent "$TAG"
+
+      - name: Select Xcode
+        run: |
+          # shellcheck source=/dev/null
+          . macos/sources.sh
+          xcode="/Applications/Xcode_${XCODE_VERSION}.app"
+          if [ ! -d "$xcode" ]; then
+            echo "::error::$xcode is not on this runner image (${ImageVersion:-unknown})"
+            exit 1
+          fi
+          sudo xcode-select -s "$xcode"
+          xcodebuild -version
+
+      - name: Build
+        run: bash macos/build.sh
+
+      - name: Check
+        run: |
+          # shellcheck source=/dev/null
+          . macos/sources.sh
+          bash macos/check.sh "dist/ffmpeg-${FFMPEG_VERSION}-${RELEASE_NUMBER}-macos-arm64-lgpl.tar.xz"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dist
+          path: dist/
+          if-no-files-found: error
+
+  verify:
+    # A fresh runner checks the uploaded artifact again, using only this commit's scripts
+    # and pins, so that nothing the build job wrote after its checks is trusted.
+    needs: build
+    runs-on: macos-26
+    permissions:
+      contents: read
+    timeout-minutes: 20
+    outputs:
+      sums: ${{ steps.hash.outputs.sums }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dist
+          path: dist
+
+      - name: Check the artifact
+        run: |
+          # shellcheck source=/dev/null
+          . macos/sources.sh
+          bash ci/verify-dist.sh dist
+          # The source tarballs must be the pinned ones (libvpx is pinned by commit, and its
+          # git archive is checked against SHA256SUMS above).
+          check_pin() {
+            actual="$(shasum -a 256 "dist/$1" | cut -d' ' -f1)"
+            if [ "$actual" != "$2" ]; then
+              echo "::error::dist/$1 is $actual, pinned $2"
+              exit 1
+            fi
+          }
+          check_pin "ffmpeg-${FFMPEG_VERSION}.tar.xz" "$FFMPEG_SHA256"
+          check_pin "dav1d-${DAV1D_VERSION}.tar.xz" "$DAV1D_SHA256"
+          check_pin "opus-${OPUS_VERSION}.tar.gz" "$OPUS_SHA256"
+          if [ ! -f "dist/ffmpeg-macos-lgpl-${GITHUB_SHA}.tar.gz" ]; then
+            echo "::error::the build scripts of $GITHUB_SHA are not in the artifact"
+            exit 1
+          fi
+          bash macos/check.sh "dist/ffmpeg-${FFMPEG_VERSION}-${RELEASE_NUMBER}-macos-arm64-lgpl.tar.xz"
+
+      - name: Record the hash of SHA256SUMS
+        id: hash
+        run: echo "sums=$(shasum -a 256 dist/SHA256SUMS | cut -d' ' -f1)" >>"$GITHUB_OUTPUT"
+
+  release:
+    needs: [build, verify]
+    if: inputs.publish && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    # Set the environment to require a reviewer and to allow main only.
+    environment: release
+    permissions:
+      contents: write
+    timeout-minutes: 30
+    env:
+      TAG: ${{ inputs.tag }}
+      VERIFIED_SUMS: ${{ needs.verify.outputs.sums }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dist
+          path: dist
+
+      - name: Check that the assets are the verified ones
+        run: |
+          bash ci/verify-dist.sh dist
+          actual="$(sha256sum dist/SHA256SUMS | cut -d' ' -f1)"
+          if [ "$actual" != "$VERIFIED_SUMS" ]; then
+            echo "::error::SHA256SUMS is $actual, but the verify job checked $VERIFIED_SUMS"
+            exit 1
+          fi
+
+      - name: Create the release as a draft, then publish it
+        run: bash ci/release.sh publish "$TAG" "$GITHUB_SHA" dist/build-info.md dist
